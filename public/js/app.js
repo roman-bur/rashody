@@ -20,7 +20,7 @@
   }
 
   function saveCurrentUser(user) {
-    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+    try { localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user)); } catch (e) { /* резерв — cookie */ }
     setCookie(COOKIE_NAME, JSON.stringify(user), 365);
   }
 
@@ -109,8 +109,8 @@
     const offline = navigator.onLine === false;
     if (offline || netProblem) {
       el.textContent = offline
-        ? '📵 Нет интернета. Расходы сейчас НЕ сохраняются, цифры на экране могут быть устаревшими.'
-        : '⚠️ Нет связи с сервером. Расходы сейчас НЕ сохраняются, цифры на экране могут быть устаревшими.';
+        ? '📵 Нет интернета. Расходы ждут подтверждения сервера, цифры на экране могут быть устаревшими.'
+        : '⚠️ Нет связи с сервером. Расходы ждут подтверждения сервера, цифры на экране могут быть устаревшими.';
       el.classList.remove('hidden');
     } else {
       el.classList.add('hidden');
@@ -121,25 +121,93 @@
     renderNetBanner();
     if (state.user) loadCategories().catch(() => {});
     refreshCurrentScreen();
+    flushPending();
   });
   window.addEventListener('offline', renderNetBanner);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) flushPending();
+  });
 
   // Расход хранится на телефоне, пока сервер не подтвердил запись. Если связь
   // пропала или приложение закрыли — он остаётся в красном списке сверху.
   const PENDING_KEY = 'expensePending';
-  function loadPending() {
-    try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch (e) { return []; }
+  const PENDING_PREFIX = PENDING_KEY + ':';
+  const sending = new Map();
+  const pendingErrors = new Map();
+  let flushing = false;
+  let retryTimer;
+
+  function loadLegacyPending() {
+    const list = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]');
+    if (!Array.isArray(list)) throw new Error('Не удалось прочитать старую очередь расходов');
+    return list;
   }
-  function savePending(list) {
-    try { localStorage.setItem(PENDING_KEY, JSON.stringify(list)); } catch (e) { /* ничего */ }
+
+  function loadPending() {
+    const entries = new Map();
+    try {
+      for (const item of loadLegacyPending()) entries.set(item.client_id, item);
+    } catch (e) { console.warn(e); }
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(PENDING_PREFIX)) continue;
+        const item = JSON.parse(localStorage.getItem(key));
+        if (item) entries.set(item.client_id, item);
+      }
+    } catch (e) { console.warn(e); }
+    return Array.from(entries.values());
+  }
+
+  function addPending(item) {
+    // Отдельный ключ защищает записи разных вкладок от перезаписи всей очереди.
+    localStorage.setItem(PENDING_PREFIX + item.client_id, JSON.stringify(item));
     renderPendingBanner();
   }
-  function addPending(item) {
-    savePending(loadPending().filter((p) => p.client_id !== item.client_id).concat([item]));
-  }
+
   function removePending(clientId) {
-    savePending(loadPending().filter((p) => p.client_id !== clientId));
+    const legacy = loadLegacyPending();
+    const remaining = legacy.filter((item) => item.client_id !== clientId);
+    if (remaining.length !== legacy.length) localStorage.setItem(PENDING_KEY, JSON.stringify(remaining));
+    localStorage.removeItem(PENDING_PREFIX + clientId);
+    pendingErrors.delete(clientId);
+    renderPendingBanner();
   }
+
+  function isRetryable(error) {
+    return error.network || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+
+  function schedulePendingRetry() {
+    if (retryTimer !== undefined) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      flushPending();
+    }, 30000);
+  }
+
+  async function flushPending() {
+    if (!state.user || flushing || navigator.onLine === false) return;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    flushing = true;
+    let savedCount = 0;
+    try {
+      for (const item of loadPending()) {
+        if (pendingErrors.get(item.client_id)?.blocked || sending.has(item.client_id)) continue;
+        try {
+          await postExpense(item);
+          savedCount++;
+        } catch (e) {
+          if (isRetryable(e)) break;
+        }
+      }
+    } finally {
+      flushing = false;
+      if (savedCount) refreshCurrentScreen();
+    }
+  }
+
   function newClientId() {
     if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
     return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
@@ -151,22 +219,39 @@
     if (!list.length) { el.classList.add('hidden'); el.innerHTML = ''; return; }
     el.classList.remove('hidden');
     el.innerHTML = `
-      <div class="pending-title">❌ Не подтверждено сервером: ${list.length}. В отчётах и балансе этих расходов НЕТ — отправьте их.</div>
+      <div class="pending-title">❌ Не подтверждено сервером: ${list.length}. На устройстве. При доступном сервере отправим автоматически.</div>
       ${list.map((p) => `
         <div class="pending-row">
           <span>${escapeHtml(p.category_name)} · ${formatMoney(p.amount)} · ${formatDateRu(p.expense_date)}${p.from_personal_cash ? ' · 💵' : ''}</span>
           <span>
-            <button class="mark-cash-btn" data-pending-send="${p.client_id}">Отправить</button>
-            <button class="expense-delete-btn" data-pending-drop="${p.client_id}" title="Не сохранять">✕</button>
+            <button class="mark-cash-btn" data-pending-send="${escapeHtml(p.client_id)}" ${sending.has(p.client_id) ? 'disabled' : ''}>Отправить</button>
+            <button class="expense-delete-btn" data-pending-drop="${escapeHtml(p.client_id)}" title="Не сохранять" ${sending.has(p.client_id) ? 'disabled' : ''}>✕</button>
+            ${pendingErrors.has(p.client_id) ? `<span>${escapeHtml(pendingErrors.get(p.client_id).message)}</span>` : ''}
           </span>
         </div>`).join('')}`;
     el.querySelectorAll('[data-pending-send]').forEach((b) => b.addEventListener('click', () => sendPending(b.dataset.pendingSend)));
     el.querySelectorAll('[data-pending-drop]').forEach((b) => b.addEventListener('click', () => {
       if (!confirm('Не сохранять этот расход? Он будет удалён с телефона.')) return;
-      removePending(b.dataset.pendingDrop);
+      if (sending.has(b.dataset.pendingDrop)) return;
+      try { removePending(b.dataset.pendingDrop); } catch (e) { showToast('Не удалось обновить очередь'); }
     }));
   }
-  async function postExpense(item) {
+  function postExpense(item) {
+    if (sending.has(item.client_id)) return sending.get(item.client_id);
+    const request = submitQueuedExpense(item).catch((e) => {
+      pendingErrors.set(item.client_id, { blocked: !isRetryable(e), message: e.message });
+      if (isRetryable(e)) schedulePendingRetry();
+      throw e;
+    }).finally(() => {
+      sending.delete(item.client_id);
+      renderPendingBanner();
+    });
+    sending.set(item.client_id, request);
+    renderPendingBanner();
+    return request;
+  }
+
+  async function submitQueuedExpense(item) {
     const saved = await api('/api/expenses', {
       method: 'POST',
       headers: item.user_id ? { 'X-User-Id': item.user_id } : {},
@@ -179,6 +264,11 @@
         from_personal_cash: item.from_personal_cash
       })
     });
+    if (!Number.isSafeInteger(saved?.id) || saved.id <= 0) {
+      const error = new Error('Сервер не подтвердил номер расхода');
+      error.network = true;
+      throw error;
+    }
     removePending(item.client_id);
     return saved;
   }
@@ -190,12 +280,11 @@
       if (item.from_personal_cash && !saved.from_personal_cash) {
         alert('Расход сохранён, но с баланса НЕ списан. Профиль → «Мои расходы без отметки» → «💵 Из моих».');
       } else {
-        showToast(saved.already_saved ? 'Этот расход уже был сохранён ранее — дубля нет' : 'Сохранено');
+        showToast(`Сохранено на сервере, №${saved.id}`);
       }
       refreshCurrentScreen();
     } catch (e) {
-      if (!e.network) removePending(clientId); // сервер отказал по существу — повтор не поможет
-      alert('Не сохранено: ' + e.message);
+      showToast('Нет подтверждения сервера. Запись в очереди: ' + e.message);
     }
   }
   function refreshCurrentScreen() {
@@ -223,8 +312,14 @@
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), options.method && options.method !== 'GET' ? 20000 : 30000) : null;
     let res;
+    let data = null;
     try {
       res = await fetch(path, Object.assign({}, options, { headers }, ctrl ? { signal: ctrl.signal } : {}));
+      try {
+        data = await res.json();
+      } catch (e) {
+        if (ctrl?.signal.aborted) throw e;
+      }
     } catch (e) {
       const err = new Error(navigator.onLine === false
         ? 'Нет интернета'
@@ -236,11 +331,11 @@
       if (timer) clearTimeout(timer);
     }
     setNetProblem(false);
-    let data = null;
-    try { data = await res.json(); } catch (e) { /* пусто (например, CSV) */ }
     if (!res.ok) {
       const message = (data && data.error) || `Ошибка запроса (${res.status})`;
-      throw new Error(message);
+      const error = new Error(message);
+      error.status = res.status;
+      throw error;
     }
     return data;
   }
@@ -301,6 +396,7 @@
       if (!e.network) showToast(e.message);
     }
     goToScreen('home');
+    flushPending();
   }
 
   async function loadCategories() {
@@ -963,17 +1059,28 @@
       from_personal_cash: fromCash
     };
     // Сначала — на телефон: если связь оборвётся или приложение закроют, расход не потеряется
-    addPending(item);
+    const queued = loadPending().find((entry) => entry.client_id === item.client_id);
+    try {
+      if (!queued) addPending(item);
+    } catch (e) {
+      errBox.textContent = 'Расход не записан на устройстве. Оставьте форму открытой и попробуйте ещё раз.';
+      errBox.classList.remove('hidden');
+      return;
+    }
     btn.disabled = true;
     btn.textContent = 'Сохраняю…';
     try {
-      const saved = await postExpense(item);
+      const saved = await postExpense(queued || item);
+      if (state.modal.clientId !== item.client_id) {
+        refreshCurrentScreen();
+        return;
+      }
       document.getElementById('confirm-text').textContent =
-        `${state.modal.categoryName}, ${formatMoney(state.modal.amount)}`;
+        `Сохранено на сервере, №${saved.id} · ${saved.category_name || item.category_name}, ${formatMoney(saved.amount)}`;
       // Проверка списания: показываем, что сохранилось на сервере, а не что отмечено
       const cashBox = document.getElementById('confirm-cash');
       cashBox.className = 'confirm-cash hidden';
-      if (fromCash && !saved.from_personal_cash) {
+      if ((queued || item).from_personal_cash && !saved.from_personal_cash) {
         cashBox.className = 'confirm-cash bad';
         cashBox.textContent = '⚠️ С баланса НЕ списано. Откройте Профиль → «Мои расходы без отметки» и нажмите «💵 Из моих».';
       } else if (saved.from_personal_cash) {
@@ -987,11 +1094,8 @@
       document.getElementById('step-confirm').classList.remove('hidden');
       if (state.currentScreen === 'home') loadHomeScreen().catch(() => {});
     } catch (e) {
-      if (!e.network) removePending(item.client_id); // сервер отказал (например, нет прав) — повтор не поможет
-      errBox.innerHTML = e.network
-        ? `❌ Сервер НЕ подтвердил сохранение: ${escapeHtml(e.message)}.<br>Считайте, что расхода в программе нет. Он ждёт на телефоне в красном списке сверху — когда появится связь, нажмите «Сохранить расход» ещё раз или «Отправить» в списке. Дубля не будет.`
-        : `❌ Расход НЕ сохранён: ${escapeHtml(e.message)}`;
-      errBox.classList.remove('hidden');
+      if (state.modal.clientId === item.client_id) closeExpenseModal();
+      showToast('Нет подтверждения сервера. Расход остался в очереди.');
     } finally {
       btn.disabled = false;
       btn.textContent = 'Сохранить расход';
@@ -1037,7 +1141,7 @@
       state.user = fresh;
       saveCurrentUser(fresh);
     } catch (e) {
-      if (!e.network) {
+      if (!isRetryable(e)) {
         // Сервер ответил, что пользователя нет или он выключен — выбрать заново
         clearStoredUser();
         await renderLogin();
